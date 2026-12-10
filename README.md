@@ -12,7 +12,7 @@ heading anchors), and renders the pages of docs.nabi-lang.org.
 nabi add markdown
 ```
 
-Needs Nabi 0.1 or later.
+Needs Nabi 0.2 or later.
 
 ## Usage
 
