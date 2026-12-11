@@ -1,0 +1,605 @@
+//! Inline content: a tree of text, code, emphasis, links and the rest,
+//! built with CommonMark's delimiter and bracket stacks, then rendered.
+
+use pkg::block::{NIL, Ref};
+use pkg::scan;
+use pkg::scan::{at, char_at, char_before, entity, html_tag, is_alnum, is_alpha, is_punct, is_sp, is_upunct, link_dest, link_label, link_title, norm_label, norm_uri, spnl};
+
+#[derive(PartialEq, Clone, Copy)]
+enum K { Root, Text, Soft, Hard, Code, Html, Emph, Strong, Del, Link, Image, Note }
+
+struct Node {
+    kind: K;
+    text: str = "";
+    dest: str = "";
+    title: str = "";
+    parent: usize = NIL;
+    first: usize = NIL;
+    last: usize = NIL;
+    prev: usize = NIL;
+    next: usize = NIL;
+}
+
+struct Delim {
+    cc: u8;
+    n: usize;
+    orig: usize;
+    node: usize;
+    prev: usize;
+    next: usize;
+    can_open: bool;
+    can_close: bool;
+}
+
+struct Bracket {
+    node: usize;
+    prev: usize;
+    prev_delim: usize;
+    index: usize;
+    image: bool;
+    active: bool = true;
+    after: bool = false;
+}
+
+/// How links and raw HTML come out.
+pub(pkg) struct Out {
+    pub(pkg) link: fn(str) -> str;
+    /// Trusted: raw HTML passes through, any scheme.
+    pub(pkg) html: bool;
+}
+
+pub(pkg) struct Inline {
+    s: str;
+    pos: usize = 0;
+    ns: List<Node> = List::new();
+    ds: List<Delim> = List::new();
+    delims: usize = NIL;
+    bs: List<Bracket> = List::new();
+    brackets: usize = NIL;
+    refs: Dict<str, Ref>;
+    html: bool;
+}
+
+/// Inline HTML of `s`.
+pub(pkg) fn render(s: str, refs: Dict<str, Ref>, o: Out) -> str {
+    let p = Inline { s: s.trim(), refs: refs, html: o.html };
+    p.ns.push(Node { kind: K::Root });
+    p.parse();
+    let out = StrBuf::new();
+    p.emit(0, o, out);
+    out.to_str()
+}
+
+/// Relative, or `http:` / `https:` / `mailto:`.
+fn safe_scheme(h: str) -> bool {
+    for c in h.chars() {
+        if c == '/' || c == '?' || c == '#' { return true; }
+        if c == ':' {
+            let l = h.to_lowercase();
+            return l.starts_with("http:") || l.starts_with("https:") || l.starts_with("mailto:");
+        }
+    }
+    true
+}
+
+impl Inline {
+    fn add(ref self, parent: usize, n: Node) -> usize {
+        let i = self.ns.len();
+        n.parent = parent;
+        n.prev = self.ns[parent].last;
+        self.ns.push(n);
+        if n.prev != NIL { self.ns[n.prev].next = i; } else { self.ns[parent].first = i; }
+        self.ns[parent].last = i;
+        i
+    }
+
+    fn text(ref self, t: str) -> usize { self.add(0, Node { kind: K::Text, text: t }) }
+
+    fn lit(ref self, t: str) { _ = self.text(t); }
+
+    fn put(ref self, parent: usize, n: Node) { _ = self.add(parent, n); }
+
+    fn unlink(ref self, i: usize) {
+        let n = self.ns[i];
+        if n.prev != NIL { self.ns[n.prev].next = n.next; } else if n.parent != NIL { self.ns[n.parent].first = n.next; }
+        if n.next != NIL { self.ns[n.next].prev = n.prev; } else if n.parent != NIL { self.ns[n.parent].last = n.prev; }
+        self.ns[i].parent = NIL;
+        self.ns[i].prev = NIL;
+        self.ns[i].next = NIL;
+    }
+
+    fn append(ref self, parent: usize, i: usize) {
+        self.unlink(i);
+        self.ns[i].parent = parent;
+        let last = self.ns[parent].last;
+        self.ns[i].prev = last;
+        if last != NIL { self.ns[last].next = i; } else { self.ns[parent].first = i; }
+        self.ns[parent].last = i;
+    }
+
+    fn insert_after(ref self, at_: usize, i: usize) {
+        self.unlink(i);
+        let next = self.ns[at_].next;
+        let parent = self.ns[at_].parent;
+        self.ns[i].parent = parent;
+        self.ns[i].prev = at_;
+        self.ns[i].next = next;
+        self.ns[at_].next = i;
+        if next != NIL { self.ns[next].prev = i; } else { self.ns[parent].last = i; }
+    }
+
+    fn parse(ref self) {
+        while self.pos < self.s.len() { self.one(); }
+        self.process_emphasis(NIL);
+    }
+
+    fn one(ref self) {
+        let c = self.s.byte(self.pos);
+        if c == b'\n' {
+            self.newline();
+        } else if c == b'\\' {
+            self.backslash();
+        } else if c == b'`' {
+            self.backticks();
+        } else if c == b'*' || c == b'_' || c == b'~' {
+            self.delim(c);
+        } else if c == b'[' {
+            if !self.footnote() {
+                self.pos += 1;
+                let n = self.text("[");
+                let at_ = self.pos - 1;
+                self.add_bracket(n, at_, false);
+            }
+        } else if c == b'!' {
+            self.pos += 1;
+            if at(self.s, self.pos) == b'[' {
+                self.pos += 1;
+                let n = self.text("![");
+                let at_ = self.pos - 1;
+                self.add_bracket(n, at_, true);
+            } else {
+                self.lit("!");
+            }
+        } else if c == b']' {
+            self.close_bracket();
+        } else if c == b'<' {
+            if !self.autolink() && !self.raw_html() {
+                self.pos += 1;
+                self.lit("<");
+            }
+        } else if c == b'&' {
+            if let (t, e) = entity(self.s, self.pos) {
+                self.lit(t);
+                self.pos = e;
+            } else {
+                self.pos += 1;
+                self.lit("&");
+            }
+        } else {
+            let k = self.pos + 1;
+            while k < self.s.len() && !is_special(self.s.byte(k)) { k += 1; }
+            let t = self.s[self.pos:k];
+            self.lit(t);
+            self.pos = k;
+        }
+    }
+
+    fn newline(ref self) {
+        self.pos += 1;
+        let last = self.ns[0].last;
+        let hard = false;
+        if last != NIL && self.ns[last].kind == K::Text && self.ns[last].text.ends_with(" ") {
+            let t = self.ns[last].text;
+            hard = t.ends_with("  ");
+            self.ns[last].text = t.trim_end_matches(" ");
+        }
+        self.put(0, Node { kind: if hard { K::Hard } else { K::Soft } });
+        while is_sp(at(self.s, self.pos)) { self.pos += 1; }
+    }
+
+    fn backslash(ref self) {
+        self.pos += 1;
+        let c = at(self.s, self.pos);
+        if c == b'\n' {
+            self.pos += 1;
+            self.put(0, Node { kind: K::Hard });
+            while is_sp(at(self.s, self.pos)) { self.pos += 1; }
+        } else if is_punct(c) {
+            let t = self.s[self.pos:self.pos + 1];
+            self.lit(t);
+            self.pos += 1;
+        } else {
+            self.lit("\\");
+        }
+    }
+
+    fn backticks(ref self) {
+        let start = self.pos;
+        let k = start;
+        while at(self.s, k) == b'`' { k += 1; }
+        let n = k - start;
+        let after = k;
+        while k < self.s.len() {
+            if self.s.byte(k) != b'`' {
+                k += 1;
+                continue;
+            }
+            let e = k;
+            while at(self.s, e) == b'`' { e += 1; }
+            if e - k == n {
+                let t = self.s[after:k].replace("\n", " ");
+                if t.len() >= 2 && t.starts_with(" ") && t.ends_with(" ") && !t.trim_matches(" ").is_empty() { t = t[1:t.len() - 1]; }
+                self.put(0, Node { kind: K::Code, text: t });
+                self.pos = e;
+                return;
+            }
+            k = e;
+        }
+        let t = self.s[start:after];
+        self.lit(t);
+        self.pos = after;
+    }
+
+    fn delim(ref self, cc: u8) {
+        let start = self.pos;
+        let k = start;
+        while at(self.s, k) == cc { k += 1; }
+        let n = k - start;
+        let before = if start == 0 { '\n' } else { char_before(self.s, start) };
+        let after = if k >= self.s.len() { '\n' } else { char_at(self.s, k) };
+        let after_ws = after.is_whitespace();
+        let after_p = is_upunct(after);
+        let before_ws = before.is_whitespace();
+        let before_p = is_upunct(before);
+        let left = !after_ws && (!after_p || before_ws || before_p);
+        let right = !before_ws && (!before_p || after_ws || after_p);
+        let can_open = left;
+        let can_close = right;
+        if cc == b'_' {
+            can_open = left && (!right || before_p);
+            can_close = right && (!left || after_p);
+        }
+        if cc == b'~' && n != 2 {
+            can_open = false;
+            can_close = false;
+        }
+        self.pos = k;
+        let t = self.s[start:k];
+        let node = self.text(t);
+        if can_open || can_close {
+            let d = self.ds.len();
+            self.ds.push(Delim { cc: cc, n: n, orig: n, node: node, prev: self.delims, next: NIL, can_open: can_open, can_close: can_close });
+            if self.delims != NIL { self.ds[self.delims].next = d; }
+            self.delims = d;
+        }
+    }
+
+    fn remove_delim(ref self, d: usize) {
+        let prev = self.ds[d].prev;
+        let next = self.ds[d].next;
+        if prev != NIL { self.ds[prev].next = next; }
+        if next == NIL { self.delims = prev; } else { self.ds[next].prev = prev; }
+    }
+
+    fn process_emphasis(ref self, bottom: usize) {
+        let openers_bottom: List<usize> = List::new();
+        for _ in 0..16 { openers_bottom.push(bottom); }
+        let closer = self.delims;
+        while closer != NIL && self.ds[closer].prev != bottom { closer = self.ds[closer].prev; }
+        while closer != NIL {
+            let cd = self.ds[closer];
+            if !cd.can_close {
+                closer = cd.next;
+                continue;
+            }
+            let ix = if cd.cc == b'~' {
+                14usize
+            } else {
+                (if cd.cc == b'_' { 2usize } else { 8usize }) + (if cd.can_open { 3usize } else { 0usize }) + cd.orig % 3
+            };
+            let opener = cd.prev;
+            let found = false;
+            while opener != NIL && opener != bottom && opener != openers_bottom[ix] {
+                let od = self.ds[opener];
+                let odd = (cd.can_open || od.can_close) && cd.orig % 3 != 0 && (od.orig + cd.orig) % 3 == 0;
+                if od.cc == cd.cc && od.can_open && (cd.cc == b'~' || !odd) {
+                    found = true;
+                    break;
+                }
+                opener = od.prev;
+            }
+            let old = closer;
+            if !found {
+                closer = cd.next;
+                openers_bottom[ix] = self.ds[old].prev;
+                if !self.ds[old].can_open { self.remove_delim(old); }
+                continue;
+            }
+            let use_ = if cd.cc == b'~' { 2usize } else if cd.n >= 2 && self.ds[opener].n >= 2 { 2usize } else { 1usize };
+            let oi = self.ds[opener].node;
+            let ci = self.ds[closer].node;
+            self.ds[opener].n -= use_;
+            self.ds[closer].n -= use_;
+            let ot = self.ns[oi].text;
+            let ct = self.ns[ci].text;
+            self.ns[oi].text = ot[:ot.len() - use_];
+            self.ns[ci].text = ct[:ct.len() - use_];
+            let kind = if cd.cc == b'~' { K::Del } else if use_ == 1 { K::Emph } else { K::Strong };
+            let e = self.ns.len();
+            self.ns.push(Node { kind: kind });
+            let tmp = self.ns[oi].next;
+            while tmp != NIL && tmp != ci {
+                let next = self.ns[tmp].next;
+                self.append(e, tmp);
+                tmp = next;
+            }
+            self.insert_after(oi, e);
+            // Delimiters between opener and closer are gone.
+            if self.ds[opener].next != closer {
+                self.ds[opener].next = closer;
+                self.ds[closer].prev = opener;
+            }
+            if self.ds[opener].n == 0 {
+                self.unlink(oi);
+                self.remove_delim(opener);
+            }
+            if self.ds[closer].n == 0 {
+                self.unlink(ci);
+                let next = self.ds[closer].next;
+                self.remove_delim(closer);
+                closer = next;
+            }
+        }
+        while self.delims != NIL && self.delims != bottom {
+            let d = self.delims;
+            self.remove_delim(d);
+        }
+    }
+
+    fn add_bracket(ref self, node: usize, index: usize, image: bool) {
+        if self.brackets != NIL { self.bs[self.brackets].after = true; }
+        let b = self.bs.len();
+        self.bs.push(Bracket { node: node, prev: self.brackets, prev_delim: self.delims, index: index, image: image });
+        self.brackets = b;
+    }
+
+    /// `[^name]`: a footnote reference.
+    fn footnote(ref self) -> bool {
+        let s = self.s;
+        if at(s, self.pos + 1) != b'^' { return false; }
+        let k = self.pos + 2;
+        while k < s.len() && s.byte(k) != b']' && s.byte(k) != b'[' && !scan::is_ws(s.byte(k)) { k += 1; }
+        if k == self.pos + 2 || at(s, k) != b']' { return false; }
+        // `[^x]` defined as a link reference is a link.
+        if norm_label(s[self.pos:k + 1]) in self.refs { return false; }
+        let name = s[self.pos + 2:k];
+        self.put(0, Node { kind: K::Note, text: name });
+        self.pos = k + 1;
+        true
+    }
+
+    fn close_bracket(ref self) {
+        self.pos += 1;
+        let start = self.pos;
+        let ob = self.brackets;
+        if ob == NIL {
+            self.lit("]");
+            return;
+        }
+        let opener = self.bs[ob];
+        if !opener.active {
+            self.lit("]");
+            self.brackets = opener.prev;
+            return;
+        }
+        let s = self.s;
+        let matched = false;
+        let dest = "";
+        let title = "";
+        // An inline link.
+        if at(s, self.pos) == b'(' {
+            let k = spnl(s, self.pos + 1);
+            if let (d, de) = link_dest(s, k) {
+                let t0 = spnl(s, de);
+                let e = t0;
+                let t = "";
+                if t0 > de {
+                    if let (tt, te) = link_title(s, t0) {
+                        t = tt;
+                        e = spnl(s, te);
+                    }
+                }
+                if at(s, e) == b')' {
+                    self.pos = e + 1;
+                    dest = d;
+                    title = t;
+                    matched = true;
+                }
+            }
+        }
+        if !matched {
+            // A reference link: full, collapsed or shortcut.
+            let label = "";
+            let le = link_label(s, self.pos);
+            if let e: usize = le {
+                if e - self.pos > 2 {
+                    label = s[self.pos:e];
+                } else if !opener.after {
+                    label = s[opener.index:start];
+                }
+            } else if !opener.after {
+                label = s[opener.index:start];
+            }
+            if !label.is_empty() {
+                if let r = self.refs.get(norm_label(label)) {
+                    dest = r.dest;
+                    title = r.title;
+                    matched = true;
+                    if let e: usize = le { self.pos = e; }
+                }
+            }
+        }
+        if !matched {
+            self.brackets = opener.prev;
+            self.pos = start;
+            self.lit("]");
+            return;
+        }
+        let n = self.add(0, Node { kind: if opener.image { K::Image } else { K::Link }, dest: dest, title: title });
+        let tmp = self.ns[opener.node].next;
+        while tmp != NIL && tmp != n {
+            let next = self.ns[tmp].next;
+            self.append(n, tmp);
+            tmp = next;
+        }
+        self.process_emphasis(opener.prev_delim);
+        self.brackets = opener.prev;
+        self.unlink(opener.node);
+        // No links in links.
+        if !opener.image {
+            let b = self.brackets;
+            while b != NIL {
+                if !self.bs[b].image { self.bs[b].active = false; }
+                b = self.bs[b].prev;
+            }
+        }
+    }
+
+    fn autolink(ref self) -> bool {
+        let s = self.s;
+        let i = self.pos + 1;
+        // URI: scheme `:` no spaces, `<` or `>`.
+        let k = i;
+        while is_alnum(at(s, k)) || at(s, k) == b'+' || at(s, k) == b'.' || at(s, k) == b'-' { k += 1; }
+        if is_alpha(at(s, i)) && k - i >= 2 && k - i <= 32 && at(s, k) == b':' {
+            let e = k + 1;
+            while e < s.len() && s.byte(e) > 0x20 && s.byte(e) != b'<' && s.byte(e) != b'>' { e += 1; }
+            if at(s, e) == b'>' {
+                let u = s[i:e];
+                let n = self.add(0, Node { kind: K::Link, dest: u });
+                self.put(n, Node { kind: K::Text, text: u });
+                self.pos = e + 1;
+                return true;
+            }
+        }
+        // Email.
+        let e = i;
+        while e < s.len() && is_email(s.byte(e)) { e += 1; }
+        if e == i || at(s, e) != b'@' { return false; }
+        let d = e + 1;
+        let label = 0usize;
+        while d < s.len() {
+            let b = s.byte(d);
+            if is_alnum(b) {
+                label += 1;
+            } else if b == b'-' && label > 0 {
+                label += 1;
+            } else if b == b'.' && label > 0 && s.byte(d - 1) != b'-' {
+                label = 0;
+            } else {
+                break;
+            }
+            if label > 63 { return false; }
+            d += 1;
+        }
+        if at(s, d) != b'>' || label == 0 || s.byte(d - 1) == b'-' { return false; }
+        let addr = s[i:d];
+        let n = self.add(0, Node { kind: K::Link, dest: "mailto:" + addr });
+        self.put(n, Node { kind: K::Text, text: addr });
+        self.pos = d + 1;
+        true
+    }
+
+    fn raw_html(ref self) -> bool {
+        let e = html_tag(self.s, self.pos) ?? 0;
+        if e == 0 { return false; }
+        let t = self.s[self.pos:e];
+        self.put(0, Node { kind: K::Html, text: t });
+        self.pos = e;
+        true
+    }
+
+    fn href(self, dest: str, o: Out) -> str {
+        let h = (o.link)(dest);
+        if !o.html && !safe_scheme(h) { return "#"; }
+        scan::esc(norm_uri(h))
+    }
+
+    fn emit(self, n: usize, o: Out, out: StrBuf) {
+        let k = self.ns[n].first;
+        while k != NIL {
+            let x = self.ns[k];
+            match x.kind {
+                Text => out.push_str(scan::esc(x.text)),
+                Soft => out.push('\n'),
+                Hard => out.push_str("<br>\n"),
+                Code => out.push_str(f"<code>{scan::esc(x.text)}</code>"),
+                Html => out.push_str(if o.html { x.text } else { scan::esc(x.text) }),
+                Emph => {
+                    out.push_str("<em>");
+                    self.emit(k, o, out);
+                    out.push_str("</em>");
+                },
+                Strong => {
+                    out.push_str("<strong>");
+                    self.emit(k, o, out);
+                    out.push_str("</strong>");
+                },
+                Del => {
+                    out.push_str("<del>");
+                    self.emit(k, o, out);
+                    out.push_str("</del>");
+                },
+                Link => {
+                    out.push_str(f"<a href=\"{self.href(x.dest, o)}\"");
+                    if !x.title.is_empty() { out.push_str(f" title=\"{scan::esc(x.title)}\""); }
+                    out.push('>');
+                    self.emit(k, o, out);
+                    out.push_str("</a>");
+                },
+                Image => {
+                    let alt = StrBuf::new();
+                    self.plain(k, alt);
+                    out.push_str(f"<img src=\"{self.href(x.dest, o)}\" alt=\"{scan::esc(alt.to_str())}\"");
+                    if !x.title.is_empty() { out.push_str(f" title=\"{scan::esc(x.title)}\""); }
+                    out.push('>');
+                },
+                Note => {
+                    let name = scan::esc(x.text);
+                    out.push_str(f"<sup class=\"fnref\"><a href=\"#fn-{name}\">{name}</a></sup>");
+                },
+                Root => {},
+            }
+            k = x.next;
+        }
+    }
+
+    /// Text of `n`'s children without tags (an image's `alt`).
+    fn plain(self, n: usize, out: StrBuf) {
+        let k = self.ns[n].first;
+        while k != NIL {
+            let x = self.ns[k];
+            match x.kind {
+                Text | Code => out.push_str(x.text),
+                Soft | Hard => out.push('\n'),
+                Html => {},
+                Note => out.push_str(x.text),
+                _ => self.plain(k, out),
+            }
+            k = x.next;
+        }
+    }
+}
+
+/// Bytes that may start an inline construct.
+fn is_special(b: u8) -> bool {
+    b == b'\n' || b == b'\\' || b == b'`' || b == b'*' || b == b'_' || b == b'~' || b == b'[' || b == b']' || b == b'!' || b == b'<' || b == b'&'
+}
+
+fn is_email(b: u8) -> bool {
+    if is_alnum(b) { return true; }
+    for c in ".!#$%&'*+/=?^_`{|}~-".bytes() {
+        if c == b { return true; }
+    }
+    false
+}

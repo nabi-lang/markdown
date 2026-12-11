@@ -1,0 +1,819 @@
+//! Block structure: lines into a tree of containers and leaves, as the
+//! CommonMark reference parsers build it (open blocks continue or close
+//! line by line, then new blocks start, then the rest is text).
+
+use pkg::scan;
+use pkg::scan::{at, has, has_ci, is_alpha, is_digit, is_sp, link_dest, link_label, link_title, norm_label, spnl};
+
+pub(pkg) const NIL: usize = usize::MAX;
+
+const CODE_INDENT: usize = 4;
+
+#[derive(PartialEq, Clone, Copy)]
+pub(pkg) enum Kind { Doc, Quote, List, Item, Para, Heading, Hr, Code, Html, Table, Note }
+
+pub(pkg) struct Block {
+    pub(pkg) kind: Kind;
+    pub(pkg) parent: usize = NIL;
+    pub(pkg) kids: List<usize> = List::new();
+    pub(pkg) open: bool = true;
+    pub(pkg) start: usize = 0;
+    pub(pkg) end: usize = 0;
+    /// Raw text: paragraph and heading content, code and HTML lines.
+    pub(pkg) text: StrBuf = StrBuf::new();
+    /// Lists and items.
+    pub(pkg) ordered: bool = false;
+    /// `-` `+` `*`, or `.` `)` after an ordered number.
+    pub(pkg) bullet: u8 = 0;
+    pub(pkg) num: str = "";
+    pub(pkg) pad: usize = 0;
+    pub(pkg) marker_off: usize = 0;
+    pub(pkg) tight: bool = true;
+    pub(pkg) level: i32 = 0;
+    /// Code: the info string; a footnote: its name.
+    pub(pkg) info: str = "";
+    pub(pkg) fenced: bool = false;
+    pub(pkg) fence_ch: u8 = 0;
+    pub(pkg) fence_len: usize = 0;
+    pub(pkg) fence_off: usize = 0;
+    pub(pkg) html_type: i32 = 0;
+    /// Tables: alignment per column, header row first.
+    pub(pkg) aligns: List<str> = List::new();
+    pub(pkg) rows: List<List<str>> = List::new();
+}
+
+pub(pkg) struct Ref {
+    pub(pkg) dest: str;
+    pub(pkg) title: str;
+}
+
+pub(pkg) struct Parser {
+    pub(pkg) bs: List<Block> = List::new();
+    pub(pkg) refs: Dict<str, Ref> = Dict::new();
+    /// Trusted input: HTML blocks are parsed.
+    html: bool;
+    tip: usize = 0;
+    oldtip: usize = 0;
+    last_matched: usize = 0;
+    all_closed: bool = true;
+    line: str = "";
+    lineno: usize = 0;
+    offset: usize = 0;
+    column: usize = 0;
+    next_nonspace: usize = 0;
+    next_nonspace_col: usize = 0;
+    indent: usize = 0;
+    indented: bool = false;
+    blank: bool = false;
+    partial_tab: bool = false;
+}
+
+const BLOCK_TAGS: [str; 62] = [
+    "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center", "col", "colgroup", "dd",
+    "details", "dialog", "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "frame",
+    "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link",
+    "main", "menu", "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section",
+    "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul",
+];
+
+/// Lines of `src` without their endings (`\n`, `\r\n`, `\r`), NUL
+/// replaced.
+fn split_lines(src: str) -> List<str> {
+    let s = if src.contains("\u{0}") { src.replace("\u{0}", "\u{fffd}") } else { src };
+    let out: List<str> = List::new();
+    let from = 0usize;
+    let i = 0usize;
+    while i < s.len() {
+        let b = s.byte(i);
+        if b == b'\n' || b == b'\r' {
+            out.push(s[from:i]);
+            if b == b'\r' && at(s, i + 1) == b'\n' { i += 1; }
+            i += 1;
+            from = i;
+            continue;
+        }
+        i += 1;
+    }
+    if from < s.len() { out.push(s[from:]); }
+    out
+}
+
+/// Cells of a table row, outer pipes dropped, `\|` unescaped.
+pub(pkg) fn cells(l: str) -> List<str> {
+    let t = l.trim();
+    if t.starts_with("|") { t = t[1:]; }
+    if t.ends_with("|") && !t.ends_with("\\|") { t = t[:t.len() - 1]; }
+    let out: List<str> = List::new();
+    let from = 0usize;
+    let i = 0usize;
+    while i < t.len() {
+        let b = t.byte(i);
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b'|' {
+            out.push(t[from:i].trim().replace("\\|", "|"));
+            from = i + 1;
+        }
+        i += 1;
+    }
+    out.push(t[from:].trim().replace("\\|", "|"));
+    out
+}
+
+/// Alignments of a table delimiter row (`| :-- | --: |`), or `none`.
+fn delim_row(l: str) -> List<str> | none {
+    if !l.contains("|") || !l.contains("-") { return none; }
+    let out: List<str> = List::new();
+    for c in cells(l) {
+        let t = c;
+        let left = t.starts_with(":");
+        let right = t.ends_with(":") && t.len() > 1;
+        if left { t = t[1:]; }
+        if right { t = t[:t.len() - 1]; }
+        if t.is_empty() { return none; }
+        for b in t.bytes() {
+            if b != b'-' { return none; }
+        }
+        out.push(if left && right { "center" } else if right { "right" } else if left { "left" } else { "" });
+    }
+    out
+}
+
+fn is_hr(s: str) -> bool {
+    let c = at(s, 0);
+    if c != b'*' && c != b'_' && c != b'-' { return false; }
+    let n = 0;
+    for b in s.bytes() {
+        if b == c {
+            n += 1;
+        } else if !is_sp(b) {
+            return false;
+        }
+    }
+    n >= 3
+}
+
+/// The kind (1 to 7) of HTML block that `s` (at `<`) starts.
+fn html_start(s: str, in_para: bool) -> i32 {
+    if has(s, 1, "!--") { return 2; }
+    if has(s, 1, "?") { return 3; }
+    if has(s, 1, "![CDATA[") { return 5; }
+    if has(s, 1, "!") && is_alpha(at(s, 2)) { return 4; }
+    for t in ["script", "pre", "textarea", "style"] {
+        if has_ci(s, 1, t) {
+            let b = at(s, 1 + t.len());
+            if b == 0 || is_sp(b) || b == b'>' { return 1; }
+        }
+    }
+    let k = if at(s, 1) == b'/' { 2usize } else { 1usize };
+    let e = k;
+    while scan::is_alnum(at(s, e)) { e += 1; }
+    if e > k {
+        let name = s[k:e].to_lowercase();
+        for t in BLOCK_TAGS {
+            if t == name {
+                let b = at(s, e);
+                if b == 0 || is_sp(b) || b == b'>' || (b == b'/' && at(s, e + 1) == b'>') { return 6; }
+            }
+        }
+    }
+    if in_para { return 0; }
+    let end = if k == 2 { scan::close_tag(s, 0) } else { scan::open_tag(s, 0) };
+    if let e: usize = end {
+        if s[e:].trim().is_empty() {
+            let n = k;
+            while scan::is_alnum(at(s, n)) || at(s, n) == b'-' { n += 1; }
+            let name = s[k:n].to_lowercase();
+            if !(name == "script" || name == "style" || name == "pre" || name == "textarea") { return 7; }
+        }
+    }
+    0
+}
+
+fn html_end(t: i32, s: str) -> bool {
+    if t == 1 {
+        let l = s.to_lowercase();
+        return l.contains("</script>") || l.contains("</pre>") || l.contains("</textarea>") || l.contains("</style>");
+    }
+    if t == 2 { return s.contains("-->"); }
+    if t == 3 { return s.contains("?>"); }
+    if t == 4 { return s.contains(">"); }
+    if t == 5 { return s.contains("]]>"); }
+    false
+}
+
+impl Parser {
+    pub(pkg) fn new(html: bool) -> Parser {
+        let p = Parser { html: html };
+        p.bs.push(Block { kind: Kind::Doc, start: 1 });
+        p
+    }
+
+    pub(pkg) fn parse(ref self, src: str) {
+        let lines = split_lines(src);
+        for l in lines { self.add_line_of(l); }
+        while self.tip != NIL {
+            let t = self.tip;
+            self.finalize(t, lines.len());
+        }
+    }
+
+    fn kind(self, b: usize) -> Kind { self.bs[b].kind }
+
+    fn last_kid(self, b: usize) -> usize {
+        let k = self.bs[b].kids;
+        if k.is_empty() { NIL } else { k[k.len() - 1] }
+    }
+
+    fn find_next_nonspace(ref self) {
+        let i = self.offset;
+        let cols = self.column;
+        while i < self.line.len() {
+            let c = self.line.byte(i);
+            if c == b' ' {
+                i += 1;
+                cols += 1;
+            } else if c == b'\t' {
+                i += 1;
+                cols += 4 - cols % 4;
+            } else {
+                break;
+            }
+        }
+        self.blank = i >= self.line.len();
+        self.next_nonspace = i;
+        self.next_nonspace_col = cols;
+        self.indent = cols - self.column;
+        self.indented = self.indent >= CODE_INDENT;
+    }
+
+    fn advance_next_nonspace(ref self) {
+        self.offset = self.next_nonspace;
+        self.column = self.next_nonspace_col;
+        self.partial_tab = false;
+    }
+
+    fn advance_offset(ref self, count: usize, columns: bool) {
+        while count > 0 && self.offset < self.line.len() {
+            let c = self.line.byte(self.offset);
+            if c == b'\t' {
+                let to_tab = 4 - self.column % 4;
+                if columns {
+                    self.partial_tab = to_tab > count;
+                    let n = if to_tab > count { count } else { to_tab };
+                    self.column += n;
+                    if !self.partial_tab { self.offset += 1; }
+                    count -= n;
+                } else {
+                    self.partial_tab = false;
+                    self.column += to_tab;
+                    self.offset += 1;
+                    count -= 1;
+                }
+            } else {
+                self.partial_tab = false;
+                self.offset += 1;
+                self.column += 1;
+                count -= 1;
+            }
+        }
+    }
+
+    fn add_text(ref self) {
+        let b = self.tip;
+        if self.partial_tab {
+            self.offset += 1;
+            let to_tab = 4 - self.column % 4;
+            for _ in 0..to_tab { self.bs[b].text.push(' '); }
+        }
+        if self.bs[b].kind == Kind::Table {
+            let rest = self.line[self.offset:];
+            if !rest.trim().is_empty() { self.bs[b].rows.push(cells(rest)); }
+            return;
+        }
+        self.bs[b].text.push_str(self.line[self.offset:]);
+        self.bs[b].text.push('\n');
+    }
+
+    fn can_contain(self, parent: Kind, child: Kind) -> bool {
+        match parent {
+            Doc | Quote | Item => child != Kind::Item,
+            List => child == Kind::Item,
+            _ => false,
+        }
+    }
+
+    fn accepts_lines(k: Kind) -> bool { k == Kind::Para || k == Kind::Code || k == Kind::Html || k == Kind::Table }
+
+    fn add_child(ref self, kind: Kind) -> usize {
+        while !self.can_contain(self.kind(self.tip), kind) {
+            let t = self.tip;
+            let l = self.lineno - 1;
+            self.finalize(t, l);
+        }
+        let n = self.bs.len();
+        self.bs.push(Block { kind: kind, parent: self.tip, start: self.lineno });
+        self.bs[self.tip].kids.push(n);
+        self.tip = n;
+        n
+    }
+
+    fn close_unmatched(ref self) {
+        if self.all_closed { return; }
+        while self.oldtip != self.last_matched {
+            let parent = self.bs[self.oldtip].parent;
+            let t = self.oldtip;
+            let l = self.lineno - 1;
+            self.finalize(t, l);
+            self.oldtip = parent;
+        }
+        self.all_closed = true;
+    }
+
+    /// Link reference definitions at the start of paragraph `b`, taken
+    /// out of its text.
+    fn take_refs(ref self, b: usize) {
+        let s = self.bs[b].text.to_str();
+        let pos = 0usize;
+        while at(s, pos) == b'[' {
+            if let e: usize = self.parse_ref(s, pos) { pos = e; } else { break; }
+        }
+        if pos > 0 {
+            self.bs[b].text = StrBuf::new();
+            self.bs[b].text.push_str(s[pos:]);
+        }
+    }
+
+    /// A link reference definition at `i`: stored, and its end returned.
+    fn parse_ref(ref self, s: str, i: usize) -> usize | none {
+        let le = link_label(s, i)?;
+        if at(s, le) != b':' { return none; }
+        let label = norm_label(s[i:le]);
+        if label.is_empty() { return none; }
+        let ds = spnl(s, le + 1);
+        let (dest, de) = link_dest(s, ds)?;
+        if de == ds { return none; }
+        let title = "";
+        let end = de;
+        let ts = spnl(s, de);
+        let titled = false;
+        if ts > de {
+            if let (t, te) = link_title(s, ts) {
+                if let k: usize = line_end(s, te) {
+                    title = t;
+                    end = k;
+                    titled = true;
+                }
+            }
+        }
+        if !titled {
+            end = line_end(s, de)?;
+        }
+        if label !in self.refs { self.refs.insert(label, Ref { dest: dest, title: title }); }
+        end
+    }
+
+    fn finalize(ref self, b: usize, line: usize) {
+        let parent = self.bs[b].parent;
+        self.bs[b].open = false;
+        self.bs[b].end = line;
+        match self.bs[b].kind {
+            Para => {
+                self.take_refs(b);
+                if self.bs[b].text.to_str().trim().is_empty() { self.unlink(b); }
+            },
+            Code => self.finish_code(b),
+            Html => {
+                let t = self.bs[b].text.to_str();
+                self.bs[b].text = StrBuf::new();
+                self.bs[b].text.push_str(t.strip_suffix("\n") ?? t);
+            },
+            Item => {
+                let last = self.last_kid(b);
+                self.bs[b].end = if last == NIL { self.bs[b].start } else { self.bs[last].end };
+            },
+            List => self.finish_list(b),
+            _ => {},
+        }
+        self.tip = parent;
+    }
+
+    fn unlink(ref self, b: usize) {
+        let p = self.bs[b].parent;
+        let kids = self.bs[p].kids;
+        for k in 0..kids.len() {
+            if kids[k] == b {
+                kids.remove(k);
+                break;
+            }
+        }
+    }
+
+    fn finish_code(ref self, b: usize) {
+        let t = self.bs[b].text.to_str();
+        if self.bs[b].fenced {
+            let nl = t.find("\n") ?? t.len();
+            self.bs[b].info = scan::unescape(t[:nl].trim());
+            self.bs[b].text = StrBuf::new();
+            if nl < t.len() { self.bs[b].text.push_str(t[nl + 1:]); }
+            return;
+        }
+        // Trailing blank lines are not part of an indented block.
+        let lines = t.split("\n").to_list();
+        lines.pop();
+        while !lines.is_empty() && lines[lines.len() - 1].trim().is_empty() {
+            lines.pop();
+            self.bs[b].end -= 1;
+        }
+        self.bs[b].text = StrBuf::new();
+        for l in lines {
+            self.bs[b].text.push_str(l);
+            self.bs[b].text.push('\n');
+        }
+    }
+
+    /// Loose if two items, or two blocks of an item, have a blank line
+    /// between them.
+    fn finish_list(ref self, b: usize) {
+        let items = self.bs[b].kids;
+        for k in 0..items.len() {
+            let it = items[k];
+            if k + 1 < items.len() && self.bs[it].end + 1 < self.bs[items[k + 1]].start {
+                self.bs[b].tight = false;
+                break;
+            }
+            let subs = self.bs[it].kids;
+            let loose = false;
+            for j in 0..subs.len() {
+                if j + 1 < subs.len() && self.bs[subs[j]].end + 1 < self.bs[subs[j + 1]].start {
+                    loose = true;
+                    break;
+                }
+            }
+            if loose {
+                self.bs[b].tight = false;
+                break;
+            }
+        }
+        let last = self.last_kid(b);
+        if last != NIL { self.bs[b].end = self.bs[last].end; }
+    }
+
+    /// 0: matched, 1: not matched, 2: the line is done (a closing fence).
+    fn continues(ref self, b: usize) -> i32 {
+        let l = self.line;
+        match self.bs[b].kind {
+            Quote => {
+                if !self.indented && at(l, self.next_nonspace) == b'>' {
+                    self.advance_next_nonspace();
+                    self.advance_offset(1, false);
+                    if is_sp(at(l, self.offset)) { self.advance_offset(1, true); }
+                    return 0;
+                }
+                1
+            },
+            Item => {
+                if self.blank {
+                    if self.bs[b].kids.is_empty() { return 1; }
+                    self.advance_next_nonspace();
+                    return 0;
+                }
+                let need = self.bs[b].marker_off + self.bs[b].pad;
+                if self.indent >= need {
+                    self.advance_offset(need, true);
+                    return 0;
+                }
+                1
+            },
+            Code => {
+                if self.bs[b].fenced {
+                    let nn = self.next_nonspace;
+                    let ch = self.bs[b].fence_ch;
+                    if self.indent <= 3 && at(l, nn) == ch {
+                        let k = nn;
+                        while at(l, k) == ch { k += 1; }
+                        if k - nn >= self.bs[b].fence_len && l[k:].trim().is_empty() {
+                            let l = self.lineno;
+                            self.finalize(b, l);
+                            return 2;
+                        }
+                    }
+                    let i = self.bs[b].fence_off;
+                    while i > 0 && is_sp(at(l, self.offset)) {
+                        self.advance_offset(1, true);
+                        i -= 1;
+                    }
+                    return 0;
+                }
+                if self.indent >= CODE_INDENT {
+                    self.advance_offset(CODE_INDENT, true);
+                    return 0;
+                }
+                if self.blank {
+                    self.advance_next_nonspace();
+                    return 0;
+                }
+                1
+            },
+            Html => if self.blank && (self.bs[b].html_type == 6 || self.bs[b].html_type == 7) { 1 } else { 0 },
+            Para => if self.blank { 1 } else { 0 },
+            Table => if self.blank || self.indented || !l[self.next_nonspace:].contains("|") { 1 } else { 0 },
+            Heading | Hr | Note => 1,
+            _ => 0,
+        }
+    }
+
+    /// 0: no start, 1: a container started, 2: a leaf started.
+    fn starts(ref self, container: usize) -> i32 {
+        let l = self.line;
+        let nn = self.next_nonspace;
+        let rest = l[nn:];
+        let c = at(l, nn);
+        let ck = self.kind(container);
+        if !self.indented {
+            // Block quote.
+            if c == b'>' {
+                self.advance_next_nonspace();
+                self.advance_offset(1, false);
+                if is_sp(at(l, self.offset)) { self.advance_offset(1, true); }
+                self.close_unmatched();
+                _ = self.add_child(Kind::Quote);
+                return 1;
+            }
+            // ATX heading.
+            if c == b'#' {
+                let n = 0usize;
+                while at(rest, n) == b'#' { n += 1; }
+                if n <= 6 && (n == rest.len() || is_sp(at(rest, n))) {
+                    self.advance_next_nonspace();
+                    self.advance_offset(n, false);
+                    self.close_unmatched();
+                    let h = self.add_child(Kind::Heading);
+                    self.bs[h].level = n as i32;
+                    let t = l[self.offset:].trim();
+                    // Closing sequence.
+                    let e = t.len();
+                    while e > 0 && t.byte(e - 1) == b'#' { e -= 1; }
+                    if e == 0 {
+                        t = "";
+                    } else if e < t.len() && is_sp(t.byte(e - 1)) {
+                        t = t[:e].trim_end();
+                    }
+                    self.bs[h].text.push_str(t);
+                    self.offset = l.len();
+                    return 2;
+                }
+            }
+            // Fenced code.
+            if c == b'`' || c == b'~' {
+                let n = 0usize;
+                while at(rest, n) == c { n += 1; }
+                if n >= 3 && !(c == b'`' && rest[n:].contains("`")) {
+                    self.close_unmatched();
+                    let f = self.add_child(Kind::Code);
+                    self.bs[f].fenced = true;
+                    self.bs[f].fence_len = n;
+                    self.bs[f].fence_ch = c;
+                    self.bs[f].fence_off = self.indent;
+                    self.advance_next_nonspace();
+                    self.advance_offset(n, false);
+                    return 2;
+                }
+            }
+            // HTML block.
+            if c == b'<' && self.html {
+                let t = html_start(rest, ck == Kind::Para);
+                if t > 0 {
+                    self.close_unmatched();
+                    let h = self.add_child(Kind::Html);
+                    self.bs[h].html_type = t;
+                    return 2;
+                }
+            }
+            // Table: a delimiter row under a paragraph's last line.
+            if ck == Kind::Para && (c == b'|' || c == b':' || c == b'-') {
+                if let r = self.table_start(container, rest) { return r; }
+            }
+            // Setext heading.
+            if ck == Kind::Para && (c == b'=' || c == b'-') {
+                let n = 0usize;
+                while at(rest, n) == c { n += 1; }
+                if rest[n:].trim().is_empty() {
+                    self.close_unmatched();
+                    self.take_refs(container);
+                    if !self.bs[container].text.to_str().trim().is_empty() {
+                        self.bs[container].kind = Kind::Heading;
+                        self.bs[container].level = if c == b'=' { 1 } else { 2 };
+                        let t = self.bs[container].text.to_str().trim();
+                        self.bs[container].text = StrBuf::new();
+                        self.bs[container].text.push_str(t);
+                        self.tip = container;
+                        self.offset = l.len();
+                        return 2;
+                    }
+                }
+            }
+            // Thematic break.
+            if is_hr(rest) {
+                self.close_unmatched();
+                _ = self.add_child(Kind::Hr);
+                self.offset = l.len();
+                return 2;
+            }
+            // Footnote definition.
+            if c == b'[' && rest.starts_with("[^") {
+                if let k: usize = rest.find("]:") {
+                    if k > 2 {
+                        self.close_unmatched();
+                        let f = self.add_child(Kind::Note);
+                        self.bs[f].info = rest[2:k];
+                        self.bs[f].text.push_str(rest[k + 2:].trim());
+                        self.offset = l.len();
+                        return 2;
+                    }
+                }
+            }
+        }
+        // List item.
+        if !self.indented || ck == Kind::List {
+            if self.list_item(container) { return 1; }
+        }
+        // Indented code.
+        if self.indented && self.kind(self.tip) != Kind::Para && !self.blank {
+            self.advance_offset(CODE_INDENT, true);
+            self.close_unmatched();
+            _ = self.add_child(Kind::Code);
+            return 2;
+        }
+        0
+    }
+
+    fn table_start(ref self, para: usize, rest: str) -> i32 | none {
+        let aligns = delim_row(rest)?;
+        let text = self.bs[para].text.to_str();
+        let body = text.strip_suffix("\n") ?? text;
+        let cut = if let k: usize = body.rfind("\n") { k + 1 } else { 0usize };
+        let head = body[cut:];
+        if !head.contains("|") { return none; }
+        let hc = cells(head);
+        if hc.len() != aligns.len() { return none; }
+        self.close_unmatched();
+        let t = para;
+        if cut == 0 {
+            self.bs[para].kind = Kind::Table;
+            self.bs[para].text = StrBuf::new();
+        } else {
+            self.bs[para].text = StrBuf::new();
+            self.bs[para].text.push_str(body[:cut]);
+            self.tip = para;
+            let l = self.lineno - 1;
+            self.finalize(para, l);
+            t = self.add_child(Kind::Table);
+            self.bs[t].start = self.lineno - 1;
+        }
+        self.bs[t].aligns = aligns;
+        self.bs[t].rows.push(hc);
+        self.tip = t;
+        self.offset = self.line.len();
+        2
+    }
+
+    fn list_item(ref self, container: usize) -> bool {
+        if self.indent >= 4 { return false; }
+        let l = self.line;
+        let nn = self.next_nonspace;
+        let c = at(l, nn);
+        let ordered = false;
+        let num = "";
+        let w = 0usize;
+        let bullet = c;
+        if c == b'-' || c == b'+' || c == b'*' {
+            w = 1;
+        } else {
+            let d = 0usize;
+            while is_digit(at(l, nn + d)) { d += 1; }
+            if d == 0 || d > 9 { return false; }
+            bullet = at(l, nn + d);
+            if bullet != b'.' && bullet != b')' { return false; }
+            num = l[nn:nn + d];
+            if self.kind(container) == Kind::Para && num != "1" { return false; }
+            ordered = true;
+            w = d + 1;
+        }
+        let nc = at(l, nn + w);
+        if !(nc == 0 || is_sp(nc)) { return false; }
+        // An item that interrupts a paragraph has content.
+        if self.kind(container) == Kind::Para && l[nn + w:].trim().is_empty() { return false; }
+        self.advance_next_nonspace();
+        self.advance_offset(w, true);
+        let col0 = self.column;
+        let off0 = self.offset;
+        loop {
+            self.advance_offset(1, true);
+            if !(self.column - col0 < 5 && is_sp(at(l, self.offset))) { break; }
+        }
+        let blank_item = self.offset >= l.len();
+        let spaces = self.column - col0;
+        let pad = w + spaces;
+        if spaces >= 5 || spaces < 1 || blank_item {
+            pad = w + 1;
+            self.column = col0;
+            self.offset = off0;
+            if is_sp(at(l, self.offset)) { self.advance_offset(1, true); }
+        }
+        self.close_unmatched();
+        let tip = self.tip;
+        if self.kind(tip) != Kind::List || self.bs[tip].ordered != ordered || self.bs[tip].bullet != bullet {
+            let li = self.add_child(Kind::List);
+            self.bs[li].ordered = ordered;
+            self.bs[li].bullet = bullet;
+            self.bs[li].num = num;
+        }
+        let it = self.add_child(Kind::Item);
+        self.bs[it].ordered = ordered;
+        self.bs[it].bullet = bullet;
+        self.bs[it].pad = pad;
+        self.bs[it].marker_off = self.indent;
+        true
+    }
+
+    fn add_line_of(ref self, ln: str) {
+        let container = 0usize;
+        self.oldtip = self.tip;
+        self.offset = 0;
+        self.column = 0;
+        self.blank = false;
+        self.partial_tab = false;
+        self.lineno += 1;
+        self.line = ln;
+        loop {
+            let last = self.last_kid(container);
+            if last == NIL || !self.bs[last].open { break; }
+            container = last;
+            self.find_next_nonspace();
+            let r = self.continues(container);
+            if r == 2 { return; }
+            if r == 1 {
+                container = self.bs[container].parent;
+                break;
+            }
+        }
+        self.all_closed = container == self.oldtip;
+        self.last_matched = container;
+        let matched_leaf = self.kind(container) != Kind::Para && Parser::accepts_lines(self.kind(container));
+        while !matched_leaf {
+            self.find_next_nonspace();
+            let c = at(ln, self.next_nonspace);
+            if !self.indented && !is_special(c) {
+                self.advance_next_nonspace();
+                break;
+            }
+            let r = self.starts(container);
+            if r == 0 {
+                self.advance_next_nonspace();
+                break;
+            }
+            container = self.tip;
+            if r == 2 { matched_leaf = true; }
+        }
+        // A lazy paragraph continuation.
+        if !self.all_closed && !self.blank && self.kind(self.tip) == Kind::Para {
+            self.add_text();
+            return;
+        }
+        self.close_unmatched();
+        let k = self.kind(container);
+        if Parser::accepts_lines(k) {
+            self.add_text();
+            if k == Kind::Html {
+                let t = self.bs[container].html_type;
+                if t >= 1 && t <= 5 && html_end(t, ln[self.offset:]) {
+                    let l = self.lineno;
+                    self.finalize(container, l);
+                }
+            }
+        } else if self.offset < ln.len() && !self.blank {
+            _ = self.add_child(Kind::Para);
+            self.advance_next_nonspace();
+            self.add_text();
+        }
+    }
+}
+
+/// Can a block start with `c`?
+fn is_special(c: u8) -> bool {
+    for s in "#`~*+_=<>-|:[".bytes() {
+        if s == c { return true; }
+    }
+    is_digit(c)
+}
+
+/// The end of the line at `i` if only spaces / tabs are left on it.
+fn line_end(s: str, i: usize) -> usize | none {
+    while is_sp(at(s, i)) { i += 1; }
+    if i >= s.len() { return i; }
+    if s.byte(i) == b'\n' { return i + 1; }
+    none
+}
