@@ -1,4 +1,4 @@
-use pkg::{render, render_untrusted, slug, Options};
+use pkg::{Options, render, render_untrusted, slug};
 
 fn html_of(src: str) -> str { render(src).html }
 
@@ -37,7 +37,7 @@ fn renders_inlines() {
     expect(html_of("snake_case_name and i*, u*") == "<p>snake_case_name and i*, u*</p>\n", "case 6");
     expect(html_of("[a `b`](x.md#y) <https://e.org> a < b & c &lt;") == "<p><a href=\"x.md#y\">a <code>b</code></a> <a href=\"https://e.org\">https://e.org</a> a &lt; b &amp; c &lt;</p>\n", "case 7");
     expect(html_of("[outer [in](a) x](b)") == "<p>[outer <a href=\"a\">in</a> x](b)</p>\n", "case 8");
-    expect(html_of("~~d~~ ![i *a*](p.png \"t\")\\\nx") == "<p><del>d</del> <img src=\"p.png\" alt=\"i a\"><br>\nx</p>\n", "del img br");
+    expect(html_of("~~d~~ ![i *a*](p.png \"t\")\\\nx") == "<p><del>d</del> <img src=\"p.png\" alt=\"i a\" title=\"t\"><br>\nx</p>\n", "del img br");
     let h = render("[a](x.md)", Options { link: |d| d.replace(".md", ".html") }).html;
     expect(h == "<p><a href=\"x.html\">a</a></p>\n", "link map");
 }
@@ -62,4 +62,17 @@ fn untrusted() {
 fn callout_labels() {
     let h = render("> [!TIP]\n> x\n", Options { callout: |k| if k == "tip" { "팁" } else { k } }).html;
     expect(h.contains("<p class=\"callout-title\">팁</p>"), "custom");
+}
+
+#[test]
+fn commonmark_blocks() {
+    let d = render("Title\n=====\n\nSub\n---\n\n    a < b\n\n- x\n");
+    expect(d.title == "Title" && d.headings.len() == 2 && d.headings[1].id == "sub", "setext");
+    expect(d.html.contains("<pre><code>a &lt; b\n</code></pre>\n"), "indented code");
+    expect(html_of("[a] [b][] [c][x] ![i][x]\n\n[a]: /a \"T\"\n[B]: </b c>\n[x]: x.png\n") == "<p><a href=\"/a\" title=\"T\">a</a> <a href=\"/b%20c\">b</a> <a href=\"x.png\">c</a> <img src=\"x.png\" alt=\"i\"></p>\n", "reference links");
+    expect(html_of("[a]\n\n[a]: #점--물음표\n") == "<p><a href=\"#점--물음표\">a</a></p>\n", "non-ASCII kept");
+    expect(html_of("a <b>c</b> <!-- d -->\n\n<!-- e -->\n") == "<p>a <b>c</b> <!-- d --></p>\n<!-- e -->\n", "raw html");
+    expect(render_untrusted("a <b>c</b>\n\n<!-- e -->\n").html == "<p>a &lt;b&gt;c&lt;/b&gt;</p>\n<p>&lt;!-- e --&gt;</p>\n", "untrusted raw html");
+    expect(html_of("&copy; &#x41; &nope;") == "<p>© A &amp;nope;</p>\n", "entities");
+    expect(html_of("a\n| x |\n| - |\n| 1 |\n") == "<p>a</p>\n<div class=\"table-wrap\"><table>\n<thead><tr><th>x</th></tr></thead>\n<tbody>\n<tr><td>1</td></tr>\n</tbody></table></div>\n", "table after a paragraph");
 }

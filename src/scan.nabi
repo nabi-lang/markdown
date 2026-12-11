@@ -1,0 +1,367 @@
+//! Byte-level scanners shared by the block and inline parsers: escapes,
+//! entities, HTML tags, link labels, destinations and titles.
+
+use pkg::entity;
+
+/// Byte `i` of `s`, or 0 past the end (input has no NUL: it is replaced).
+pub(pkg) fn at(s: str, i: usize) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+pub(pkg) fn is_sp(b: u8) -> bool { b == b' ' || b == b'\t' }
+
+/// Space, tab, line ending, line tabulation or form feed.
+pub(pkg) fn is_ws(b: u8) -> bool { b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 0x0b || b == 0x0c }
+
+pub(pkg) fn is_punct(b: u8) -> bool { b < 0x80 && (b as char).is_ascii_punctuation() }
+
+pub(pkg) fn is_alpha(b: u8) -> bool { b < 0x80 && (b as char).is_ascii_alphabetic() }
+
+pub(pkg) fn is_digit(b: u8) -> bool { b >= b'0' && b <= b'9' }
+
+pub(pkg) fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+
+/// Does `s` hold `p` at `i`, ASCII case ignored?
+pub(pkg) fn has_ci(s: str, i: usize, p: str) -> bool {
+    if i + p.len() > s.len() { return false; }
+    for k in 0..p.len() {
+        let a = s.byte(i + k);
+        let b = p.byte(k);
+        if a != b && (a as char).to_ascii_lowercase() != (b as char) { return false; }
+    }
+    true
+}
+
+/// Does `s` hold `p` at `i`?
+pub(pkg) fn has(s: str, i: usize, p: str) -> bool {
+    if i + p.len() > s.len() { return false; }
+    for k in 0..p.len() {
+        if s.byte(i + k) != p.byte(k) { return false; }
+    }
+    true
+}
+
+/// Index of `p` in `s` at or after `i`.
+pub(pkg) fn find_from(s: str, i: usize, p: str) -> usize | none {
+    if i > s.len() { return none; }
+    if let k: usize = s[i:].find(p) { return i + k; }
+    none
+}
+
+/// The char that starts at byte `i`.
+pub(pkg) fn char_at(s: str, i: usize) -> char {
+    let b = s.byte(i);
+    if b < 0x80 { return b as char; }
+    let n = if b >= 0xf0 { 4usize } else if b >= 0xe0 { 3usize } else { 2usize };
+    let v = (b as u32) & (0x7fu32 >> (n as u32));
+    for k in 1..n {
+        v = (v << 6) | ((at(s, i + k) as u32) & 0x3f);
+    }
+    try? char::try_from(v) ?? '\u{fffd}'
+}
+
+/// The char that ends just before byte `i`.
+pub(pkg) fn char_before(s: str, i: usize) -> char {
+    let k = i - 1;
+    while k > 0 && (s.byte(k) & 0xc0) == 0x80 { k -= 1; }
+    char_at(s, k)
+}
+
+/// Unicode punctuation or symbol (P or S), near enough: ASCII
+/// punctuation, or a non-ASCII char that is not alphanumeric, white
+/// space or a control.
+pub(pkg) fn is_upunct(c: char) -> bool {
+    if (c as u32) < 0x80 { return c.is_ascii_punctuation(); }
+    !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control()
+}
+
+pub(pkg) fn esc(s: str) -> str {
+    let i = 0usize;
+    while i < s.len() {
+        let b = s.byte(i);
+        if b == b'&' || b == b'<' || b == b'>' || b == b'"' { break; }
+        i += 1;
+    }
+    if i == s.len() { return s; }
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// The entity or numeric character reference at `i` (`&`): its text and
+/// the end, or `none`.
+pub(pkg) fn entity(s: str, i: usize) -> (str, usize) | none {
+    let k = i + 1;
+    if at(s, k) == b'#' {
+        k += 1;
+        let hex = at(s, k) == b'x' || at(s, k) == b'X';
+        if hex { k += 1; }
+        let from = k;
+        let v = 0u32;
+        while k < s.len() && k - from < 8 {
+            let c = s.byte(k) as char;
+            if let d: u32 = c.to_digit(if hex { 16u32 } else { 10u32 }) {
+                v = v * (if hex { 16u32 } else { 10u32 }) + d;
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        let n = k - from;
+        if n == 0 || n > (if hex { 6usize } else { 7usize }) || at(s, k) != b';' { return none; }
+        let c = if v == 0 { '\u{fffd}' } else { try? char::try_from(v) ?? '\u{fffd}' };
+        return (c.to_str(), k + 1);
+    }
+    let from = k;
+    while k < s.len() && k - from <= 32 && is_alnum(s.byte(k)) { k += 1; }
+    if k == from || at(s, k) != b';' || !is_alpha(s.byte(from)) { return none; }
+    if let t: str = entity::lookup(s[from:k]) { return (t, k + 1); }
+    none
+}
+
+/// `s` with backslash escapes and character references resolved.
+pub(pkg) fn unescape(s: str) -> str {
+    if !s.contains("\\") && !s.contains("&") { return s; }
+    let out = StrBuf::new();
+    let i = 0usize;
+    let from = 0usize;
+    while i < s.len() {
+        let b = s.byte(i);
+        if b == b'\\' && is_punct(at(s, i + 1)) {
+            out.push_str(s[from:i]);
+            out.push(s.byte(i + 1) as char);
+            i += 2;
+            from = i;
+            continue;
+        }
+        if b == b'&' {
+            if let (t, e) = entity(s, i) {
+                out.push_str(s[from:i]);
+                out.push_str(t);
+                i = e;
+                from = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(s[from:]);
+    out.to_str()
+}
+
+/// Non-ASCII stays as is, so a fragment matches the heading id it names,
+/// and so do `{` / `}` of templates filled in after rendering.
+fn is_uri_safe(b: u8) -> bool {
+    if is_alnum(b) || b >= 0x80 { return true; }
+    for c in ";/?:@&=+$,-_.!~*'()#{}".bytes() {
+        if c == b { return true; }
+    }
+    false
+}
+
+fn is_hex(b: u8) -> bool { b < 0x80 && (b as char).is_ascii_hexdigit() }
+
+/// A link destination with the ASCII that may not appear in a URL
+/// percent-encoded, as CommonMark renderers do; `%XX` stays.
+pub(pkg) fn norm_uri(s: str) -> str {
+    let i = 0usize;
+    while i < s.len() && is_uri_safe(s.byte(i)) { i += 1; }
+    if i == s.len() { return s; }
+    let out = StrBuf::new();
+    out.push_str(s[:i]);
+    let digits = "0123456789ABCDEF";
+    while i < s.len() {
+        let b = s.byte(i);
+        if b >= 0x80 {
+            let e = i + 1;
+            while e < s.len() && s.byte(e) >= 0x80 { e += 1; }
+            out.push_str(s[i:e]);
+            i = e;
+            continue;
+        }
+        if is_uri_safe(b) || (b == b'%' && is_hex(at(s, i + 1)) && is_hex(at(s, i + 2))) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(digits.byte((b >> 4) as usize) as char);
+            out.push(digits.byte((b & 15) as usize) as char);
+        }
+        i += 1;
+    }
+    out.to_str()
+}
+
+/// A link label (`[..]` included) as the key of its definition: inner
+/// whitespace collapsed, case folded.
+pub(pkg) fn norm_label(s: str) -> str {
+    let t = s[1:s.len() - 1].trim();
+    let out = StrBuf::new();
+    let sp = false;
+    for c in t.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if !sp { out.push(' '); }
+            sp = true;
+        } else {
+            out.push(c);
+            sp = false;
+        }
+    }
+    out.to_str().casefold()
+}
+
+/// Spaces / tabs, at most one line ending, spaces / tabs.
+pub(pkg) fn spnl(s: str, i: usize) -> usize {
+    while is_sp(at(s, i)) { i += 1; }
+    if at(s, i) == b'\n' {
+        i += 1;
+        while is_sp(at(s, i)) { i += 1; }
+    }
+    i
+}
+
+/// End of the link label at `i` (`[`), after its `]`.
+pub(pkg) fn link_label(s: str, i: usize) -> usize | none {
+    if at(s, i) != b'[' { return none; }
+    let k = i + 1;
+    while k < s.len() {
+        let b = s.byte(k);
+        if b == b'\\' && k + 1 < s.len() {
+            k += 2;
+            continue;
+        }
+        if b == b'[' { return none; }
+        if b == b']' {
+            if k - i - 1 > 999 { return none; }
+            return k + 1;
+        }
+        k += 1;
+    }
+    none
+}
+
+/// The link destination at `i` (unescaped) and its end.
+pub(pkg) fn link_dest(s: str, i: usize) -> (str, usize) | none {
+    if at(s, i) == b'<' {
+        let k = i + 1;
+        while k < s.len() {
+            let b = s.byte(k);
+            if b == b'>' { return (unescape(s[i + 1:k]), k + 1); }
+            if b == b'<' || b == b'\n' { return none; }
+            if b == b'\\' && k + 1 < s.len() {
+                k += 2;
+                continue;
+            }
+            k += 1;
+        }
+        return none;
+    }
+    let k = i;
+    let depth = 0;
+    while k < s.len() {
+        let b = s.byte(k);
+        if b == b'\\' && is_punct(at(s, k + 1)) {
+            k += 2;
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            if depth == 0 { break; }
+            depth -= 1;
+        } else if b <= 0x20 || b == 0x7f {
+            break;
+        }
+        k += 1;
+    }
+    if k == i && at(s, k) != b')' { return none; }
+    if depth != 0 { return none; }
+    (unescape(s[i:k]), k)
+}
+
+/// The link title at `i` (unescaped, quotes dropped) and its end.
+pub(pkg) fn link_title(s: str, i: usize) -> (str, usize) | none {
+    let open = at(s, i);
+    let close = if open == b'"' || open == b'\'' { open } else if open == b'(' { b')' } else { return none; };
+    let k = i + 1;
+    while k < s.len() {
+        let b = s.byte(k);
+        if b == b'\\' && k + 1 < s.len() {
+            k += 2;
+            continue;
+        }
+        if b == close { return (unescape(s[i + 1:k]), k + 1); }
+        if open == b'(' && b == b'(' { return none; }
+        k += 1;
+    }
+    none
+}
+
+fn tag_name_end(s: str, i: usize) -> usize | none {
+    if !is_alpha(at(s, i)) { return none; }
+    let k = i + 1;
+    while is_alnum(at(s, k)) || at(s, k) == b'-' { k += 1; }
+    k
+}
+
+fn skip_ws(s: str, i: usize) -> usize {
+    while is_ws(at(s, i)) { i += 1; }
+    i
+}
+
+/// End of the open tag at `i` (`<`).
+pub(pkg) fn open_tag(s: str, i: usize) -> usize | none {
+    let k = tag_name_end(s, i + 1)?;
+    loop {
+        let w = skip_ws(s, k);
+        let b = at(s, w);
+        if b == b'>' { return w + 1; }
+        if b == b'/' {
+            if at(s, w + 1) == b'>' { return w + 2; }
+            return none;
+        }
+        // An attribute needs whitespace before it.
+        if w == k { return none; }
+        if !(is_alpha(b) || b == b'_' || b == b':') { return none; }
+        k = w + 1;
+        while is_alnum(at(s, k)) || at(s, k) == b'_' || at(s, k) == b':' || at(s, k) == b'.' || at(s, k) == b'-' { k += 1; }
+        let v = skip_ws(s, k);
+        if at(s, v) != b'=' { continue; }
+        v = skip_ws(s, v + 1);
+        let q = at(s, v);
+        if q == b'"' || q == b'\'' {
+            let e = find_from(s, v + 1, if q == b'"' { "\"" } else { "'" })?;
+            k = e + 1;
+        } else {
+            let e = v;
+            while e < s.len() {
+                let c = s.byte(e);
+                if c <= 0x20 || c == b'"' || c == b'\'' || c == b'=' || c == b'<' || c == b'>' || c == b'`' { break; }
+                e += 1;
+            }
+            if e == v { return none; }
+            k = e;
+        }
+    }
+    none
+}
+
+/// End of the closing tag at `i` (`<`).
+pub(pkg) fn close_tag(s: str, i: usize) -> usize | none {
+    if at(s, i + 1) != b'/' { return none; }
+    let k = skip_ws(s, tag_name_end(s, i + 2)?);
+    if at(s, k) == b'>' { k + 1 } else { none }
+}
+
+/// End of the raw HTML at `i` (`<`): a tag, comment, processing
+/// instruction, declaration or CDATA section.
+pub(pkg) fn html_tag(s: str, i: usize) -> usize | none {
+    let b = at(s, i + 1);
+    if is_alpha(b) { return open_tag(s, i); }
+    if b == b'/' { return close_tag(s, i); }
+    if b == b'?' { return find_from(s, i + 2, "?>")? + 2; }
+    if b != b'!' { return none; }
+    if has(s, i, "<!--") {
+        if has(s, i, "<!-->") { return i + 5; }
+        if has(s, i, "<!--->") { return i + 6; }
+        return find_from(s, i + 4, "-->")? + 3;
+    }
+    if has(s, i, "<![CDATA[") { return find_from(s, i + 9, "]]>")? + 3; }
+    if is_alpha(at(s, i + 2)) { return find_from(s, i + 2, ">")? + 1; }
+    none
+}

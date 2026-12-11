@@ -1,0 +1,6 @@
+# CommonMark examples that fail on purpose. tests/spec.nabi fails when one
+# not listed here fails, or when one listed here passes.
+
+# Non-ASCII in a link destination is not percent-encoded, so a link to
+# `#heading-id` matches the id as written (`#점--물음표`).
+32 33 206 503 507
