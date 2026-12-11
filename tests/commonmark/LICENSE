@@ -1,0 +1,11 @@
+spec.json holds the examples of the CommonMark Spec, version 0.31.2
+(2024-01-28), as published at https://spec.commonmark.org/0.31.2/spec.json.
+
+CommonMark Spec, copyright John MacFarlane.
+
+Licensed under the Creative Commons Attribution-ShareAlike 4.0 International
+License (CC BY-SA 4.0): https://creativecommons.org/licenses/by-sa/4.0/
+
+The examples are used unchanged, as test data. The rest of this repository is
+licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE at the
+root).

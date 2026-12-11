@@ -1,0 +1,404 @@
+// The CommonMark spec examples (tests/commonmark/spec.json, CC BY-SA 4.0)
+// through `render`. Both sides are normalized as the reference runner's
+// normalize.py does; heading anchors are dropped from ours first.
+//
+// tests/commonmark/failing.txt lists the examples known to fail. A new
+// failure fails the test, and so does a listed example that passes: the
+// list only shrinks.
+
+use pkg::render;
+
+const SPEC: str = include_str!("commonmark/spec.json");
+const FAILING: str = include_str!("commonmark/failing.txt");
+
+struct Example {
+    number: i64;
+    section: str;
+    markdown: str;
+    html: str;
+}
+
+/// A JSON reader for the shape of spec.json: an array of flat objects
+/// of strings and integers.
+struct Json {
+    s: str;
+    i: usize;
+}
+
+impl Json {
+    fn ws(ref self) {
+        while self.i < self.s.len() {
+            let b = self.s.byte(self.i);
+            if b != b' ' && b != b'\n' && b != b'\r' && b != b'\t' { break; }
+            self.i += 1;
+        }
+    }
+
+    fn eat(ref self, b: u8) {
+        self.ws();
+        if self.i >= self.s.len() || self.s.byte(self.i) != b { panic(f"spec.json: expected `{b as char}` at byte {self.i}"); }
+        self.i += 1;
+    }
+
+    fn peek(ref self) -> u8 {
+        self.ws();
+        if self.i < self.s.len() { self.s.byte(self.i) } else { 0 }
+    }
+
+    fn hex4(ref self) -> u32 {
+        let v = 0u32;
+        for _ in 0..4 {
+            let c = self.s.byte(self.i) as char;
+            v = v * 16 + (c.to_digit(16) ?? 0);
+            self.i += 1;
+        }
+        v
+    }
+
+    fn string(ref self) -> str {
+        self.eat(b'"');
+        let out = StrBuf::new();
+        let from = self.i;
+        loop {
+            let b = self.s.byte(self.i);
+            if b == b'"' { break; }
+            if b != b'\\' {
+                self.i += 1;
+                continue;
+            }
+            out.push_str(self.s[from:self.i]);
+            let e = self.s.byte(self.i + 1);
+            self.i += 2;
+            if e == b'n' {
+                out.push('\n');
+            } else if e == b't' {
+                out.push('\t');
+            } else if e == b'r' {
+                out.push('\r');
+            } else if e == b'b' {
+                out.push('\u{8}');
+            } else if e == b'f' {
+                out.push('\u{c}');
+            } else if e == b'u' {
+                let v = self.hex4();
+                if v >= 0xd800 && v < 0xdc00 {
+                    self.i += 2;
+                    v = 0x10000 + ((v - 0xd800) << 10) + (self.hex4() - 0xdc00);
+                }
+                out.push(try? char::try_from(v) ?? '\u{fffd}');
+            } else {
+                out.push(e as char);
+            }
+            from = self.i;
+        }
+        out.push_str(self.s[from:self.i]);
+        self.i += 1;
+        out.to_str()
+    }
+
+    fn number(ref self) -> i64 {
+        self.ws();
+        let from = self.i;
+        while self.i < self.s.len() && (self.s.byte(self.i) as char).is_ascii_digit() { self.i += 1; }
+        try! self.s[from:self.i].parse::<i64>()
+    }
+
+    fn examples(ref self) -> List<Example> {
+        let out: List<Example> = List::new();
+        self.eat(b'[');
+        while self.peek() == b'{' {
+            self.eat(b'{');
+            let ex = Example { number: 0, section: "", markdown: "", html: "" };
+            while self.peek() == b'"' {
+                let key = self.string();
+                self.eat(b':');
+                if key == "markdown" {
+                    ex.markdown = self.string();
+                } else if key == "html" {
+                    ex.html = self.string();
+                } else if key == "section" {
+                    ex.section = self.string();
+                } else if key == "example" {
+                    ex.number = self.number();
+                } else if self.peek() == b'"' {
+                    _ = self.string();
+                } else {
+                    _ = self.number();
+                }
+                if self.peek() == b',' { self.eat(b','); }
+            }
+            self.eat(b'}');
+            out.push(ex);
+            if self.peek() == b',' { self.eat(b','); }
+        }
+        self.eat(b']');
+        out
+    }
+}
+
+const BLOCK_TAGS: [str; 51] = [
+    "article", "header", "aside", "hgroup", "blockquote", "hr", "iframe", "body", "li", "map", "button", "object", "canvas",
+    "ol", "caption", "output", "col", "p", "colgroup", "pre", "dd", "progress", "div", "fieldset", "section", "dl", "table",
+    "td", "dt", "tbody", "embed", "textarea", "fieldset", "tfoot", "figcaption", "th", "figure", "thead", "footer", "tr",
+    "form", "ul", "h1", "h2", "h3", "h4", "h5", "h6", "video", "script", "style",
+];
+
+fn is_block_tag(t: str) -> bool {
+    for b in BLOCK_TAGS {
+        if b == t { return true; }
+    }
+    false
+}
+
+fn is_ws(b: u8) -> bool { b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'\u{c}' }
+
+/// normalize.py's MyHTMLParser.
+struct Norm {
+    out: str;
+    last: str;
+    last_tag: str;
+    in_pre: bool;
+}
+
+impl Norm {
+    fn data(ref self, d: str) {
+        let after_tag = self.last == "endtag" || self.last == "starttag";
+        let after_block = after_tag && is_block_tag(self.last_tag);
+        if after_tag && self.last_tag == "br" { d = d.trim_start_matches("\n"); }
+        if !self.in_pre {
+            let b = StrBuf::new();
+            let sp = false;
+            for c in d.chars() {
+                if c.is_whitespace() {
+                    if !sp { b.push(' '); }
+                    sp = true;
+                } else {
+                    b.push(c);
+                    sp = false;
+                }
+            }
+            d = b.to_str();
+        }
+        if after_block && !self.in_pre {
+            if self.last == "starttag" {
+                d = d.trim_start();
+            } else {
+                d = d.trim();
+            }
+        }
+        self.out = self.out + d;
+        self.last = "data";
+    }
+
+    fn end_tag(ref self, tag: str) {
+        if tag == "pre" {
+            self.in_pre = false;
+        } else if is_block_tag(tag) {
+            self.out = self.out.trim_end();
+        }
+        self.out = self.out + f"</{tag}>";
+        self.last_tag = tag;
+        self.last = "endtag";
+    }
+
+    fn start_tag(ref self, tag: str, attrs: List<(str, str | none)>) {
+        if tag == "pre" { self.in_pre = true; }
+        if is_block_tag(tag) { self.out = self.out.trim_end(); }
+        let b = StrBuf::new();
+        b.push('<');
+        b.push_str(tag);
+        attrs.sort_by(|x, y| x.0.cmp(y.0));
+        for (k, v) in attrs {
+            b.push(' ');
+            b.push_str(k);
+            if let s: str = v { b.push_str(f"=\"{s}\""); }
+        }
+        b.push('>');
+        self.out = self.out + b.to_str();
+        self.last_tag = tag;
+        self.last = "starttag";
+    }
+
+    /// `<..>` at `t`; false if it is no tag (then it is text).
+    fn tag(ref self, t: str) -> bool {
+        if t.starts_with("<!--") {
+            self.out = self.out + t;
+            self.last = "comment";
+            return true;
+        }
+        if t.starts_with("<!") {
+            self.out = self.out + t;
+            self.last = "decl";
+            return true;
+        }
+        if t.starts_with("<?") {
+            self.out = self.out + t;
+            self.last = "pi";
+            return true;
+        }
+        let close = t.starts_with("</");
+        let i = if close { 2usize } else { 1usize };
+        let n = t.len() - 1;
+        if i >= n || !(t.byte(i) as char).is_ascii_alphabetic() { return false; }
+        let from = i;
+        while i < n && !is_ws(t.byte(i)) && t.byte(i) != b'/' && t.byte(i) != b'>' { i += 1; }
+        let name = t[from:i].to_lowercase();
+        if close {
+            self.end_tag(name);
+            return true;
+        }
+        let attrs: List<(str, str | none)> = List::new();
+        let empty = false;
+        while i < n {
+            let b = t.byte(i);
+            if is_ws(b) {
+                i += 1;
+                continue;
+            }
+            if b == b'/' {
+                empty = true;
+                i += 1;
+                continue;
+            }
+            let ka = i;
+            while i < n && !is_ws(t.byte(i)) && t.byte(i) != b'=' && t.byte(i) != b'>' && !(t.byte(i) == b'/' && i + 1 == n) { i += 1; }
+            if i == ka { i += 1; }
+            let key = t[ka:i].to_lowercase();
+            while i < n && is_ws(t.byte(i)) { i += 1; }
+            if i < n && t.byte(i) == b'=' {
+                i += 1;
+                while i < n && is_ws(t.byte(i)) { i += 1; }
+                let q = if i < n { t.byte(i) } else { 0 };
+                if q == b'"' || q == b'\'' {
+                    let va = i + 1;
+                    i = va;
+                    while i < n && t.byte(i) != q { i += 1; }
+                    attrs.push((key, t[va:i]));
+                    i += 1;
+                } else {
+                    let va = i;
+                    while i < n && !is_ws(t.byte(i)) { i += 1; }
+                    attrs.push((key, t[va:i]));
+                }
+            } else {
+                attrs.push((key, none));
+            }
+        }
+        self.start_tag(name, attrs);
+        if empty { self.last = "endtag"; }
+        true
+    }
+}
+
+fn normalize(html: str) -> str {
+    let n = Norm { out: "", last: "starttag", last_tag: "", in_pre: false };
+    let i = 0usize;
+    let len = html.len();
+    while i < len {
+        if html[i:].starts_with("<![CDATA[") {
+            let e = (html[i:].find("]]>") ?? (len - i - 3)) + i + 3;
+            n.out = n.out + html[i:e];
+            i = e;
+            continue;
+        }
+        if html.byte(i) == b'<' {
+            if let k: usize = html[i:].find(">") {
+                let t = html[i:i + k + 1];
+                let more = html[i + 1:i + k];
+                if !more.contains("<") && n.tag(t) {
+                    i += k + 1;
+                    continue;
+                }
+            }
+            n.data("<");
+            i += 1;
+            continue;
+        }
+        let e = (html[i:].find("<") ?? (len - i)) + i;
+        n.data(html[i:e]);
+        i = e;
+    }
+    n.out
+}
+
+/// Our output without the heading anchors CommonMark has no part in.
+fn drop_anchors(html: str) -> str {
+    let out = StrBuf::new();
+    let rest = html;
+    while let k: usize = rest.find("<a class=\"anchor\" href=\"") {
+        let e = rest[k:].find("</a>") ?? 0;
+        let head = rest[:k];
+        // `<hN id=".."` just before.
+        if let h: usize = head.rfind(" id=\"") {
+            let q = h + 5 + (head[h + 5:].find("\"") ?? 0) + 1;
+            out.push_str(head[:h]);
+            out.push_str(head[q:]);
+        } else {
+            out.push_str(head);
+        }
+        rest = rest[k + e + 4:];
+    }
+    out.push_str(rest);
+    out.to_str()
+}
+
+fn known_failing() -> List<i64> {
+    let out: List<i64> = List::new();
+    for l in FAILING.lines() {
+        let t = (l.split_once("#")?.0 ?? l).trim();
+        if t.is_empty() { continue; }
+        for w in t.split_whitespace() { out.push(try! w.parse::<i64>()); }
+    }
+    out
+}
+
+fn show(s: str) -> str { s.replace("\t", "→").replace("\n", "↵\n") }
+
+#[test]
+fn commonmark_spec() {
+    let all = Json { s: SPEC, i: 0 }.examples();
+    let known = known_failing();
+    let fails: List<i64> = List::new();
+    let report = StrBuf::new();
+    let sections: List<str> = List::new();
+    let pass: Dict<str, i32> = Dict::new();
+    let total: Dict<str, i32> = Dict::new();
+    for ex in all {
+        if ex.section !in total {
+            sections.push(ex.section);
+            total.insert(ex.section, 0);
+            pass.insert(ex.section, 0);
+        }
+        total.insert(ex.section, (total.get(ex.section) ?? 0) + 1);
+        let got = normalize(drop_anchors(render(ex.markdown).html));
+        let want = normalize(ex.html);
+        if got == want {
+            pass.insert(ex.section, (pass.get(ex.section) ?? 0) + 1);
+            if ex.number in known { report.push_str(f"example {ex.number} ({ex.section}) passes now: take it out of tests/commonmark/failing.txt\n"); }
+            continue;
+        }
+        fails.push(ex.number);
+        if ex.number !in known {
+            report.push_str(f"example {ex.number} ({ex.section}) fails:\n--- markdown\n{show(ex.markdown)}\n--- want\n{show(want)}\n--- got\n{show(got)}\n\n");
+        }
+    }
+    let ok = all.len() - fails.len();
+    println(f"CommonMark {ok}/{all.len()}");
+    for s in sections { println(f"  {s}: {pass.get(s) ?? 0}/{total.get(s) ?? 0}"); }
+    if !report.is_empty() {
+        let list = fails.map(|n| n.to_str()).to_list().join("\n");
+        panic(f"{report.to_str()}the failing examples now:\n{list}\n");
+    }
+}
+
+#[test]
+fn normalizer() {
+    assert_eq(normalize("<p>a  <em>b</em></p>\n<hr />\n<ul>\n<li>x</li>\n</ul>\n"), "<p>a <em>b</em></p><hr><ul><li>x</li></ul>");
+    assert_eq(normalize("<a title=\"t\" href=\"u\">x</a>"), "<a href=\"u\" title=\"t\">x</a>");
+    assert_eq(normalize("<pre><code>a\n  b\n</code></pre>"), "<pre><code>a\n  b\n</code></pre>");
+    assert_eq(drop_anchors("<h2 id=\"x-y\"><a class=\"anchor\" href=\"#x-y\" aria-hidden=\"true\">#</a>X y</h2>\n"), "<h2>X y</h2>\n");
+    let all = Json { s: SPEC, i: 0 }.examples();
+    assert_eq(all.len(), 652usize);
+    assert_eq(all[0].markdown, "\tfoo\tbaz\t\tbim\n");
+    assert(normalize(render(all[5].markdown).html) != normalize(render(all[6].markdown).html), "examples differ");
+}
